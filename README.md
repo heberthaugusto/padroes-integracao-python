@@ -12,30 +12,32 @@
 
 ## 🎯 Por que este repositório
 
-A maior parte do trabalho em uma integração está nas exceções: o ERP desligado à noite, dois webhooks do mesmo pedido chegando juntos, a plataforma mudando um status por conta própria, a promoção que precisa entrar às 8h e sair às 18h, o pedido que mistura produto e curso. Cada módulo aqui resolve um desses problemas de forma isolada e testável.
+A maior parte do trabalho em uma integração está nas exceções: o ERP desligado à noite, dois avisos do mesmo pedido chegando juntos, a plataforma mudando um status por conta própria, a promoção que precisa entrar às 8h e sair às 18h, o pedido que mistura produto e curso. Cada módulo aqui resolve um desses problemas de forma isolada e testável.
 
 A arquitetura completa em que esses padrões foram aplicados está descrita no [estudo de caso da integração e-commerce x ERP](https://github.com/heberthaugusto/integracao-ecommerce-erp-estudo-de-caso).
 
 ## 📦 Os padrões
 
-| Módulo | Problema | Solução |
+Cada linha traz o problema e a solução em uma frase. O número ao lado da solução leva a uma nota, no fim da página, com o detalhe técnico.
+
+| Módulo | Problema | Solução em uma frase |
 |---|---|---|
-| [`webhook_app.py`](padroes/webhook_app.py) | Sem validação de assinatura, qualquer requisição é aceita; com resposta lenta, a plataforma reenvia o evento e gera duplicidade | Flask com validação HMAC-SHA256, resposta 200 imediata, processamento em thread e enfileiramento em falha |
-| [`estado_json.py`](padroes/estado_json.py) | Dois eventos do mesmo pedido chegam ao mesmo tempo e ambos iniciam a importação | Lock por chave + mapa de estado em JSON com gravação atômica. `processar_uma_vez` garante idempotência |
-| [`fila_retentativas.py`](padroes/fila_retentativas.py) | O ERP fica desligado fora do horário comercial e cada tentativa registra um erro de conexão no log | Fila persistente sem prazo de desistência, com deduplicação, contador de tentativas e janela de funcionamento do sistema externo |
-| [`sincronizacao_com_espera.py`](padroes/sincronizacao_com_espera.py) | O estoque é atualizado antes da precificação do lote e o site vende com o preço desatualizado | Todo aumento de estoque espera um prazo antes de ser propagado; diminuições vão na hora |
-| [`agenda_promocoes.py`](padroes/agenda_promocoes.py) | A plataforma não agenda preço promocional | Relógio a cada minuto sobre uma agenda em cache, relida da fonte a cada 5 minutos e resistente a queda do banco. Decisão em função pura |
-| [`dividir_pedido_misto.py`](padroes/dividir_pedido_misto.py) | Produto físico e serviço no mesmo pedido seguem fluxos fiscais diferentes | Divisão em dois pedidos com rateio de desconto em `Decimal`, conferência cruzada entre plataforma e ERP e soma fechando ao centavo. Em caso de divergência, o pedido não é dividido |
-| [`status_idempotente.py`](padroes/status_idempotente.py) | A resposta "já está nesse status", tratada como erro, gerou cerca de 3.000 retentativas em um único pedido | Classificar a resposta da API: objetivo alcançado por outro caminho é sucesso |
+| [`webhook_app.py`](padroes/webhook_app.py) | Quem descobre o endereço do receptor consegue disparar ações no ERP. E, se a resposta demora, a plataforma reenvia o aviso e o pedido chega duas vezes | Só aceita aviso com assinatura válida, responde na hora e processa em segundo plano[^webhook] |
+| [`estado_json.py`](padroes/estado_json.py) | Dois avisos do mesmo pedido chegam ao mesmo tempo e ambos iniciam a importação | Anota o que já foi feito com cada pedido e atende um aviso por vez, então o pedido só é importado uma vez[^estado] |
+| [`fila_retentativas.py`](padroes/fila_retentativas.py) | O ERP fica desligado fora do horário comercial, e o pedido feito à noite não tem para onde ir | Guarda a ação em uma fila e repete quando o ERP volta, sem desistir e sem duplicar[^fila] |
+| [`sincronizacao_com_espera.py`](padroes/sincronizacao_com_espera.py) | O estoque sobe antes de o lote novo ser precificado, e o site vende com o preço desatualizado | Aumento de estoque espera um prazo antes de ir para o site. Redução vai na hora[^espera] |
+| [`agenda_promocoes.py`](padroes/agenda_promocoes.py) | A plataforma não agenda preço promocional | Confere a cada minuto se alguma promoção deve entrar ou sair, e continua funcionando se o banco do ERP cair[^agenda] |
+| [`dividir_pedido_misto.py`](padroes/dividir_pedido_misto.py) | Produto físico e serviço no mesmo pedido precisam de notas fiscais diferentes | Divide o pedido em dois, com os valores fechando ao centavo. Se algo não bate, não divide[^misto] |
+| [`status_idempotente.py`](padroes/status_idempotente.py) | A resposta "já está nesse status", tratada como erro, gerou cerca de 3.000 retentativas em um único pedido | Se o pedido já está no status desejado, considera resolvido e para de tentar[^status] |
 
 ## ✨ Lições que o código carrega
 
-- **Idempotência é requisito.** Webhooks são reenviados, reconciliações reprocessam e usuários repetem a mesma ação. Toda operação precisa poder ser executada novamente sem efeito colateral.
-- **Fila sem prazo de desistência, mas com contador.** O sistema externo pode ficar horas indisponível. O que indica um item preso é o número de tentativas, não um timeout.
-- **Funções puras para as decisões.** `decidir`, `dividir_pedido`, `classificar_resposta` e `decidir_envio_estoque` não tocam rede nem disco, por isso todos os cenários têm teste.
-- **Em caso de divergência, não executar.** Quando duas fontes discordam ou os valores não fecham, o padrão é encaminhar para o tratamento manual e registrar o motivo, sem gravar um dado incorreto.
-- **Valores monetários em `Decimal`.** Com arredondamento explícito e destino definido para a diferença de centavos.
-- **Cache como resiliência.** A última leitura válida da fonte é usada até que ela volte a responder. Uma promoção não deixa de entrar por causa de uma indisponibilidade do banco minutos antes do horário.
+- **Tudo precisa poder ser repetido sem estrago (idempotência).** Webhooks são reenviados, reconciliações reprocessam e usuários repetem a mesma ação. Executar de novo não pode duplicar nem alterar o resultado.
+- **Fila sem prazo de desistência, mas com contador.** O sistema externo pode ficar horas indisponível. O que indica um item preso é o número de tentativas, não um tempo limite.
+- **Decisão separada da execução (funções puras).** `decidir`, `dividir_pedido`, `classificar_resposta` e `decidir_envio_estoque` só recebem dados e devolvem a resposta, sem tocar em rede nem em disco. Por isso todos os cenários têm teste.
+- **Em caso de divergência, não executar.** Quando duas fontes discordam ou os valores não fecham, o pedido vai para o tratamento manual com o motivo registrado, sem gravar um dado incorreto.
+- **Dinheiro em `Decimal`.** Com arredondamento explícito e destino definido para a diferença de centavos.
+- **Cache como resiliência.** A última leitura válida da fonte é usada até que ela volte a responder. Uma promoção não deixa de entrar porque o banco ficou indisponível minutos antes do horário.
 
 ## 🚀 Como rodar
 
@@ -68,7 +70,7 @@ O "ERP" simulado fica fora do ar em minutos ímpares. Envie um evento nesse mome
 
 ## 🧰 Stack
 
-Python 3.10+, Flask, `threading`, `hmac`, `decimal`, `dataclasses`, pytest. Sem banco de dados e sem dependência de nenhuma plataforma: tudo que é externo entra por injeção de dependência (funções e clientes passados por parâmetro), o que é também o que torna o código testável.
+Python 3.10+, Flask, `threading`, `hmac`, `decimal`, `dataclasses`, pytest. Sem banco de dados e sem dependência de nenhuma plataforma: tudo que é externo entra por injeção de dependência (funções e clientes passados por parâmetro), o que também torna o código testável.
 
 ---
 
@@ -80,3 +82,21 @@ Python 3.10+, Flask, `threading`, `hmac`, `decimal`, `dataclasses`, pytest. Sem 
 [![GitHub](https://img.shields.io/badge/GitHub-100000?style=flat&logo=github&logoColor=white)](https://github.com/heberthaugusto)
 
 *Desenvolvido com IA generativa (Claude) como ferramenta de trabalho, a partir de padrões projetados, validados e mantidos pelo autor em produção.*
+
+---
+
+## 📝 Notas
+
+[^webhook]: **Receptor de webhooks.** Aplicação Flask. A assinatura é um HMAC-SHA256 do corpo da requisição, calculado com o segredo do aplicativo e conferido com `hmac.compare_digest`. O endpoint só valida, registra e devolve 200. A comunicação com o ERP roda em uma thread e, se falhar, o evento vai para a fila de retentativas.
+
+[^estado]: **Estado e trava por pedido.** `EstadoJson` é um mapa (pedido → dados) salvo em arquivo JSON com gravação atômica: escreve em um arquivo temporário e renomeia, então uma queda no meio da escrita não corrompe o arquivo. `LocksPorChave` cria uma trava por pedido, e pedidos diferentes não esperam uns pelos outros. `processar_uma_vez` junta os dois: trava, relê o estado, decide e grava.
+
+[^fila]: **Fila de retentativas.** A fila é um arquivo JSON e não aceita a mesma ação duas vezes para o mesmo pedido. `JanelaFuncionamento` informa os horários em que o ERP está ligado. Fora deles a fila nem tenta, o que evita encher o log de erros de conexão. Não há prazo de desistência: o contador de tentativas é que mostra um item preso, que precisa de intervenção humana.
+
+[^espera]: **Sincronização com espera.** `decidir_envio_estoque` devolve "aguardar" quando o estoque aumentou (possível recebimento de mercadoria) e "enviar" nos demais casos. As chaves em espera ficam em JSON, para a espera sobreviver a uma reinicialização do serviço. Ao fim do prazo, preço e estoque são enviados juntos.
+
+[^agenda]: **Agenda de promoções.** São duas frequências separadas. A agenda é relida do banco do ERP no máximo a cada 5 minutos e salva em arquivo (cache). O relógio roda a cada minuto e trabalha só sobre esse arquivo. Se o banco cair, vale a última agenda salva, e a promoção ainda entra e sai no horário. A regra fica em `decidir`, uma função pura: recebe a agenda, as promoções já aplicadas e o horário, e devolve a lista de ações. Por isso é testada sem banco e sem API.
+
+[^misto]: **Divisão de pedido misto.** Plataforma e ERP precisam concordar sobre o que é serviço. O desconto é rateado na proporção dos itens de cada lado, o frete fica no pedido de produtos e a soma dos dois pedidos é conferida contra o total pago. Tudo em `Decimal`. Qualquer divergência devolve `NaoDividir` com o motivo, e o pedido segue para o tratamento manual.
+
+[^status]: **Status idempotente.** `classificar_resposta` lê a resposta da API e devolve OK, JA_ESTAVA ou ERRO. JA_ESTAVA conta como sucesso, porque o objetivo ("o pedido estar no status X") foi alcançado por outro caminho, como quando a transportadora marca a entrega antes da integração.
